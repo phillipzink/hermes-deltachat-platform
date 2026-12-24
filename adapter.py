@@ -983,6 +983,22 @@ def _is_inside(path: str, dirs) -> bool:
         current = parent
 
 
+def _is_protected_delivery_path(adapter, path) -> bool:
+    """True if *path* lies under a directory that must never be sent.
+
+    why separate from _safe_delivery_path: the adapter's own delivery filters
+    call this, and _safe_delivery_path calls those filters — checking the
+    protected set directly here avoids recursing. Fail closed if the set
+    cannot be computed.
+    """
+    if not isinstance(path, (str, os.PathLike)):
+        return False
+    try:
+        return _is_inside(os.path.expanduser(os.fspath(path)), _protected_dirs(adapter))
+    except Exception:
+        return True
+
+
 def _safe_delivery_path(adapter, path) -> Optional[str]:
     """The validated host path for *path*, or None if delivery policy refuses it.
 
@@ -2485,6 +2501,20 @@ class DeltaChatAdapter(BasePlatformAdapter):
                     chat_id, None, error="Delta Chat not connected"
                 )
 
+            # why here, not only in the filters: direct send_file/send_video/
+            # send_image_file callers and _standalone_send reach this tail
+            # without going through one of the delivery filters.
+            file_field = fields.get("file")
+            if _is_protected_delivery_path(self, file_field):
+                logger.warning(
+                    "Refusing to send file under a protected directory: %r",
+                    file_field,
+                )
+                self._bump_stat(f"{stat}_send_failed")
+                return self._send_result(
+                    chat_id, None, error="file path lies in a protected location"
+                )
+
             from deltachat2.types import MsgData
 
             msg_data = MsgData(quoted_message_id=_quote_id(reply_to), **fields)
@@ -3345,7 +3375,9 @@ class DeltaChatAdapter(BasePlatformAdapter):
         """Remap /workspace/ container paths to host cache before validation.
 
         An unresolvable container path is passed through unchanged; the base
-        validator then rejects it.
+        validator then rejects it. Media under the Delta Chat data dir or the
+        Hermes logs is dropped after validation — Hermes' own denylist knows
+        its secrets, not ours.
         """
         remapped = [
             (self._remap_container_path(media_path) or media_path, is_voice)
@@ -3353,13 +3385,24 @@ class DeltaChatAdapter(BasePlatformAdapter):
         ]
         base_fn = BasePlatformAdapter.filter_media_delivery_paths
         if _base_supports_session_key(base_fn):
-            return base_fn(remapped, session_key=session_key)
-        return base_fn(remapped)
+            validated = base_fn(remapped, session_key=session_key)
+        else:
+            validated = base_fn(remapped)
+        kept = []
+        for item in validated or []:
+            path = item[0] if isinstance(item, (tuple, list)) else item
+            if _is_protected_delivery_path(self, path):
+                logger.warning("Refusing media path under a protected dir: %r", path)
+                continue
+            kept.append(item)
+        return kept
 
     def filter_local_delivery_paths(self, file_paths, session_key: str = ""):
         """Remap /workspace/ container paths to host cache before validation.
 
-        An unresolvable container path is dropped.
+        An unresolvable container path is dropped. Paths under the Delta Chat
+        data dir or the Hermes logs are dropped too (see
+        filter_media_delivery_paths).
         """
         remapped = []
         for file_path in file_paths or []:
@@ -3369,8 +3412,16 @@ class DeltaChatAdapter(BasePlatformAdapter):
                 remapped.append(cached)
         base_fn = BasePlatformAdapter.filter_local_delivery_paths
         if _base_supports_session_key(base_fn):
-            return base_fn(remapped, session_key=session_key)
-        return base_fn(remapped)
+            validated = base_fn(remapped, session_key=session_key)
+        else:
+            validated = base_fn(remapped)
+        kept = []
+        for path in validated or []:
+            if _is_protected_delivery_path(self, path):
+                logger.warning("Refusing path under a protected dir: %r", path)
+                continue
+            kept.append(path)
+        return kept
 
     def _rpc_server_exit_code(self) -> Optional[int]:
         """Exit code of the deltachat-rpc-server subprocess, or None if alive.
@@ -4953,19 +5004,20 @@ def register_rpc_tools(ctx) -> None:
             # has no other downstream validator of its own, so this call is
             # the only thing standing between an agent-supplied path and an
             # arbitrary host file read.
-            validated_paths = adapter.filter_local_delivery_paths([file_path])
-            if not validated_paths:
+            safe_path = _safe_delivery_path(adapter, file_path)
+            if not safe_path:
                 return json.dumps(
                     {
                         "error": f"'{file_path}' could not be delivered — not found, "
-                        "or blocked by policy. In the Docker sandbox write to "
-                        "/workspace/; otherwise use an absolute path that exists "
-                        "on the host."
+                        "or blocked by policy (including the Delta Chat data "
+                        "directory and Hermes logs). In the Docker sandbox write "
+                        "to /workspace/; otherwise use an absolute path that "
+                        "exists on the host."
                     }
                 )
             try:
                 result = await adapter.send_document(
-                    str(real_chat_id), validated_paths[0], caption=text or None
+                    str(real_chat_id), safe_path, caption=text or None
                 )
             except Exception as e:
                 logger.error("dc_send_message file send failed: %s", e, exc_info=True)
