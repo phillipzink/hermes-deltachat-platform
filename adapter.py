@@ -999,6 +999,89 @@ def _safe_delivery_path(adapter, path) -> Optional[str]:
     return safe[0]
 
 
+def _quoted_message_params(param_names, full_params):
+    """Yield ``(label, value)`` for every quoted-message id in a safe RPC call.
+
+    Covers both shapes core accepts: a top-level ``quotedMessageId`` parameter
+    (misc_send_msg, misc_set_draft) and the ``quotedMessageId`` field inside
+    send_msg's ``data`` object (deltachat2's snake-to-camel conversion means a
+    caller may spell the key either way).
+    """
+    for name, value in zip(param_names, full_params):
+        if name.replace("_", "").lower() == "quotedmessageid" and value is not None:
+            yield name, value
+        elif name == "data" and isinstance(value, dict):
+            for key, item in value.items():
+                if (
+                    isinstance(key, str)
+                    and key.replace("_", "").lower() == "quotedmessageid"
+                    and item is not None
+                ):
+                    yield f"data.{key}", item
+
+
+async def _refuse_foreign_quote(
+    adapter, method, real_chat_id, param_names, full_params
+) -> Optional[str]:
+    """Error JSON if any quoted message belongs to a chat other than ours.
+
+    why: ``quotedMessageId`` is a global row id, and core's own cross-chat
+    quote check in ``prepare_send_msg`` is skipped when ``Config::Bot`` is
+    set — which this adapter sets on every account. The chat token scopes the
+    target ``chatId`` only; without this check a caller could quote a message
+    from any other chat and have its text embedded in the reply.
+    """
+    for where, value in _quoted_message_params(param_names, full_params):
+        quoted_id = None
+        if not isinstance(value, bool):
+            try:
+                quoted_id = int(value)
+            except (TypeError, ValueError):
+                quoted_id = None
+        if quoted_id is None or quoted_id < 0:
+            logger.warning(
+                "Safe RPC call %r REFUSED (invalid quoted message id %r)",
+                method,
+                value,
+            )
+            return json.dumps(
+                {"error": f"'{method}': {where} must be a quoted message id"}
+            )
+        try:
+            quoted = await adapter.rpc.get_message(adapter.account_id, quoted_id)
+        except Exception as e:
+            logger.warning(
+                "Safe RPC call %r REFUSED (could not verify %s): %s",
+                method,
+                where,
+                e,
+            )
+            return json.dumps(
+                {
+                    "error": (
+                        f"'{method}': {where} could not be verified; quoting is "
+                        "allowed only inside this chat"
+                    )
+                }
+            )
+        if not quoted or str(quoted.get("chat_id")) != str(real_chat_id):
+            logger.warning(
+                "Safe RPC call %r REFUSED (%s is outside chat %s)",
+                method,
+                where,
+                real_chat_id,
+            )
+            return json.dumps(
+                {
+                    "error": (
+                        f"'{method}': {where} refers to a message outside this "
+                        "chat; quoting another chat is not allowed"
+                    )
+                }
+            )
+    return None
+
+
 def _refuse_path(method: str, path) -> str:
     # why: %r — the path is model-supplied; a newline must not forge a log line.
     logger.warning("Safe RPC call %r REFUSED (unsafe file path): %r", method, path)
@@ -4768,6 +4851,12 @@ def register_rpc_tools(ctx) -> None:
                 if safe is None:
                     return _refuse_path(method, value)
                 full_params[i] = safe
+
+        quote_refusal = await _refuse_foreign_quote(
+            adapter, method, real_chat_id, param_names, full_params
+        )
+        if quote_refusal is not None:
+            return quote_refusal
 
         logger.info("Safe RPC call: %s (chat_id=%s)", method, real_chat_id)
         try:
